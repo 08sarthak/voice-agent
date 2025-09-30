@@ -1,0 +1,435 @@
+from dotenv import load_dotenv
+
+from livekit import agents
+from livekit.agents import AgentSession, Agent, RoomInputOptions
+from livekit.plugins import (
+    openai,
+    cartesia,
+    deepgram,
+    noise_cancellation,
+    silero,
+)
+from livekit.plugins.turn_detector.multilingual import MultilingualModel
+
+load_dotenv(".env.local")
+
+
+class Assistant(Agent):
+    def __init__(self) -> None:
+        super().__init__(instructions="You are a helpful voice AI assistant.")
+
+
+async def entrypoint(ctx: agents.JobContext):
+    session = AgentSession(
+        stt = openai.STT(model="gpt-4o-transcribe"),
+        llm=openai.LLM(model="gpt-4o-mini"),
+        tts = openai.TTS(model="gpt-4o-mini-tts",voice="ash",instructions="Speak in a friendly and conversational tone."),
+        vad=silero.VAD.load(),
+        turn_detection=MultilingualModel(),
+    )
+
+    await session.start(
+        room=ctx.room,
+        agent=Assistant(),
+        room_input_options=RoomInputOptions(
+            # For telephony applications, use `BVCTelephony` instead for best results
+            #noise_cancellation=noise_cancellation.BVC(), 
+        ),
+    )
+
+    await session.generate_reply(
+        instructions="Greet the user and offer your assistance."
+    )
+
+
+if __name__ == "__main__":
+    agents.cli.run_app(agents.WorkerOptions(entrypoint_fnc=entrypoint))
+
+
+##########################################################################################
+
+import os
+import re
+import json
+import logging
+import asyncio
+from datetime import datetime, timezone
+from typing import Optional, Dict, List
+
+from dotenv import load_dotenv
+
+from livekit import agents
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    JobContext,
+    RoomInputOptions,
+    RunContext,
+    WorkerOptions,
+)
+from livekit.agents.llm import function_tool
+from livekit.plugins import openai, silero
+
+# -------------------- logging & env --------------------
+logger = logging.getLogger("agent")
+logging.basicConfig(level=logging.INFO)
+
+load_dotenv(".env.local")
+
+DATABASE_URL = os.getenv("DATABASE_URL", "mongodb://localhost:27017/voice-agent")
+DEFAULT_DB = os.getenv("MONGO_INITDB_DATABASE", None)
+
+def _mask(s: Optional[str]) -> str:
+    if not s:
+        return ""
+    return s[:2] + "..." + s[-2:] if len(s) > 6 else "***"
+
+print("=== Environment Variables Debug (masked) ===")
+print(f"OPENAI_API_KEY: {_mask(os.getenv('OPENAI_API_KEY'))}")
+print(f"LIVEKIT_API_KEY: {_mask(os.getenv('LIVEKIT_API_KEY'))}")
+print(f"LIVEKIT_API_SECRET: {_mask(os.getenv('LIVEKIT_API_SECRET'))}")
+print(f"DATABASE_URL: {DATABASE_URL}")
+print(f"MONGO_INITDB_DATABASE: {DEFAULT_DB or '(infer from URL)'}")
+print("===========================================")
+
+# -------------------- Mongo (async, via Motor) --------------------
+try:
+    from motor.motor_asyncio import AsyncIOMotorClient
+    _MOTOR_AVAILABLE = True
+except Exception:
+    AsyncIOMotorClient = None  # type: ignore
+    _MOTOR_AVAILABLE = False
+
+def _infer_db_name(url: str) -> str:
+    if DEFAULT_DB:
+        return DEFAULT_DB
+    m = re.search(r"/([^/?#]+)(?:\?|$)", url)
+    return m.group(1) if m else "voice-agent"
+
+DB_NAME = _infer_db_name(DATABASE_URL)
+
+async def _get_db():
+    if not _MOTOR_AVAILABLE:
+        raise RuntimeError("motor is not installed. Run: uv pip install motor")
+    client = AsyncIOMotorClient(DATABASE_URL)
+    return client[DB_NAME]
+
+async def save_note_to_db(note: Dict) -> bool:
+    db = await _get_db()
+    coll = db["preconsult_notes"]
+    to_insert = {
+        **note,
+        "_saved_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "note_version": "preconsult.simple.v1",
+    }
+    await coll.insert_one(to_insert)
+    return True
+
+# -------------------- Canonical QIDs (simplified core set) -------------------
+# We assume contact & personal info are handled BEFORE voice. Keep name only.
+QIDS: List[str] = [
+    "consent_intake",
+    "patient_name",
+
+    # Core: CC + HPI (doctor-friendly)
+    "chief_complaint",
+    "hpi_onset",        # e.g., "began 3 days ago"
+    "hpi_duration",     # free text; no heavy parsing here
+    "hpi_location",     # site/side
+    "hpi_quality",      # sharp/dull/burning etc.
+    "hpi_severity",     # 0–10
+    "hpi_aggravating",
+    "hpi_relieving",
+    "hpi_associated",
+
+    # Meds / Allergies
+    "medications",      # "Name dose freq; Name dose freq"
+    "allergies",        # "Penicillin - rash; ..."
+
+    # Past history (concise)
+    "pmh",              # past medical history (free list)
+    "psh",              # past surgical history (free list)
+    "family_history",   # short free text
+
+    # Social history (one short field to keep it simple)
+    "social_history",   # smoking/alcohol/drugs/occupation in the patient's own words
+
+    # Catch-all for anything the patient volunteers that doesn't fit above
+    "other_context",
+
+    # Sharing consent
+    "share_with_clinician",
+]
+
+# -------------------- Tiny helpers (keep it lean) ----------------------------
+def parse_bool(text: Optional[str]) -> Optional[bool]:
+    if not text:
+        return None
+    t = text.strip().lower()
+    if t in {"yes", "y", "true", "ok", "sure", "haan"}:
+        return True
+    if t in {"no", "n", "false", "nah", "na"}:
+        return False
+    return None
+
+def parse_int_in_range(text: Optional[str], lo: int, hi: int) -> Optional[int]:
+    if not text:
+        return None
+    m = re.search(r"-?\d+", text)
+    if not m:
+        return None
+    val = int(m.group(0))
+    return val if lo <= val <= hi else None
+
+def to_list_semicolon_or_comma(text: Optional[str]) -> List[str]:
+    if not text:
+        return []
+    sep = ";" if ";" in text else ","
+    parts = [p.strip() for p in text.split(sep)]
+    return [p for p in parts if p]
+
+# -------------------- Assistant (simple & strict where it matters) -----------
+class PreConsultIntakeAssistant(Agent):
+    """
+    Voice-based medical intake assistant (simplified).
+    PURPOSE: Gather a concise pre-consultation history and prepare a clinician-facing note.
+    NOTES:
+      • No diagnosis or treatment advice.
+      • NO questions on sex/pregnancy/LMP/gynecologic topics unless the patient volunteers it.
+      • Only 'patient_name' is collected from personal details in-voice (others are pre-collected).
+    Runtime state in session.userdata:
+      { "answers": [{id, text, ts}], "start": iso, "survey_complete": bool, "note_json": Dict }
+    """
+
+    def __init__(self) -> None:
+        super().__init__(instructions=(
+            "You are a professional voice-based Medical Intake Assistant.\n"
+            "GOAL: Collect a brief, structured pre-consultation history and produce ONE final JSON note, "
+            "but DO NOT display or speak the JSON. Only say a short thank-you at the end.\n\n"
+            "CANONICAL QIDS (use ONLY these with record_answer):\n"
+            f"{', '.join(QIDS)}\n\n"
+            "INTERVIEW RULES (simple & natural):\n"
+            "• Start by obtaining consent for intake (consent_intake). If refused, politely end.\n"
+            "• Ask ONE question at a time. Be clear, friendly, and neutral. Avoid medical jargon.\n"
+            "• After each user answer, call `record_answer(qid, answer)` using the above QIDs.\n"
+            "• PRIORITY: chief_complaint → HPI (onset, duration, location, quality, severity, aggravating, relieving, associated) "
+            "→ medications → allergies → pmh/psh → family_history → social_history → other_context.\n"
+            "• Validate severity is 0–10; if invalid, briefly reprompt and then record the corrected value.\n"
+            "• DO NOT ask about sex, pregnancy, menstrual cycle, or gynecologic topics. "
+            "If the patient VOLUNTEERS such information, do not explore it further—just capture a short summary under `other_context`.\n"
+            "• Keep target duration ~6–8 minutes. If the patient says 'skip' or 'move on', respect that and continue.\n"
+            "• If finished or the patient says 'stop', call `finalize_note()` and then speak only a brief thank-you line.\n"
+            "• Never provide diagnoses or treatment suggestions.\n"
+        ))
+
+    @function_tool
+    async def record_answer(self, context: RunContext, qid: str, answer: str) -> str:
+        """
+        Save/replace one answer (last-write-wins).
+        """
+        if qid not in QIDS:
+            logger.warning("record_answer received unknown qid: %s", qid)
+            return "ok"
+        ud = context.session.userdata
+        ans: List[Dict] = ud.setdefault("answers", [])
+        # last-write-wins for a clean final note
+        ans[:] = [a for a in ans if a.get("id") != qid]
+        ans.append({
+            "id": qid,
+            "text": answer,
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        })
+        if "start" not in ud:
+            ud["start"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return "ok"
+
+    @function_tool
+    async def finalize_note(self, context: RunContext) -> Dict:
+        """
+        Build clinician-facing note, save to Mongo, stash in userdata, flag completion, return minimal ack.
+        """
+        ud = context.session.userdata
+        answers: List[Dict] = ud.get("answers", [])
+        start_iso = ud.get("start")
+
+        def a(q: str) -> Optional[str]:
+            for it in reversed(answers):  # latest
+                if it.get("id") == q:
+                    return it.get("text")
+            return None
+
+        # duration (seconds) for metadata
+        duration_sec = 0
+        try:
+            if start_iso:
+                start_dt = datetime.fromisoformat(start_iso)
+                if start_dt.tzinfo is None:
+                    start_dt = start_dt.replace(tzinfo=timezone.utc)
+                duration_sec = max(0, int((datetime.now(timezone.utc) - start_dt).total_seconds()))
+        except Exception:
+            pass
+
+        consent_intake = parse_bool(a("consent_intake"))
+        if consent_intake is False:
+            note = {
+                "consent": {"intake_consent": False, "share_with_clinician": None},
+                "metadata": {
+                    "language": "auto",
+                    "duration_seconds_estimate": duration_sec,
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                },
+            }
+            try:
+                saved = await save_note_to_db(note)
+                note["_db_saved"] = bool(saved)
+            except Exception as e:
+                note["_db_saved"] = False
+                note["_db_error"] = str(e)
+            ud["note_json"] = note
+            ud["survey_complete"] = True
+            return {"status": "ok"}
+
+        # Map fields (light normalization only where critical)
+        name = a("patient_name") or None
+        chief = a("chief_complaint") or None
+
+        hpi = {
+            "onset_raw": a("hpi_onset") or None,
+            "duration_raw": a("hpi_duration") or None,
+            "location": a("hpi_location") or None,
+            "quality": a("hpi_quality") or None,
+            "severity_0_10": parse_int_in_range(a("hpi_severity"), 0, 10),
+            "aggravating_factors": to_list_semicolon_or_comma(a("hpi_aggravating")),
+            "relieving_factors": to_list_semicolon_or_comma(a("hpi_relieving")),
+            "associated_symptoms": to_list_semicolon_or_comma(a("hpi_associated")),
+        }
+
+        meds = to_list_semicolon_or_comma(a("medications"))
+        allergies = to_list_semicolon_or_comma(a("allergies"))
+        pmh = to_list_semicolon_or_comma(a("pmh"))
+        psh = to_list_semicolon_or_comma(a("psh"))
+        fam = a("family_history") or None
+        social = a("social_history") or None
+        other = a("other_context") or None
+
+        share_with_clinician = parse_bool(a("share_with_clinician"))
+
+        note: Dict = {
+            "patient": {
+                "name": name,
+            },
+            "intake": {
+                "chief_complaint": chief,
+                "history_of_present_illness": hpi,
+                "medications_raw": meds,
+                "allergies_raw": allergies,
+                "past_history": {
+                    "medical": pmh,
+                    "surgical": psh,
+                },
+                "family_history": fam,
+                "social_history": social,
+                "other_context": other,
+            },
+            "consent": {
+                "intake_consent": bool(consent_intake) if consent_intake is not None else None,
+                "share_with_clinician": bool(share_with_clinician) if share_with_clinician is not None else None,
+            },
+            "metadata": {
+                "language": "auto",
+                "duration_seconds_estimate": duration_sec,
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            },
+        }
+
+        # Save & finalize
+        try:
+            saved = await save_note_to_db(note)
+            note["_db_saved"] = bool(saved)
+        except Exception as e:
+            note["_db_saved"] = False
+            note["_db_error"] = str(e)
+
+        ud["note_json"] = note
+        ud["survey_complete"] = True
+        return {"status": "ok"}
+
+# -------------------- Entrypoint --------------------
+async def entrypoint(ctx: JobContext):
+    session = AgentSession(
+        stt=openai.STT(model="gpt-4o-transcribe"),
+        llm=openai.LLM(model="gpt-4o-mini"),
+        tts=openai.TTS(
+            model="gpt-4o-mini-tts",
+            voice="ash",
+            instructions=(
+                "Speak calmly, clearly, and one question at a time. "
+                "Pause after each question. Avoid medical jargon."
+            ),
+        ),
+        vad=silero.VAD.load(),
+        preemptive_generation=True,
+    )
+
+    await session.start(
+        room=ctx.room,
+        agent=PreConsultIntakeAssistant(),
+        room_input_options=RoomInputOptions(),
+    )
+
+    # Seed userdata
+    try:
+        session.userdata = {
+            "answers": [],
+            "survey_complete": False,
+            "note_json": None,
+        }  # type: ignore[assignment]
+    except Exception as e:
+        logger.warning("Failed to seed userdata: %s", e)
+
+    # Kick off
+    await session.generate_reply(
+        instructions=(
+            "Greet the patient briefly. Obtain consent (consent_intake). "
+            "If consent is given, ask for the patient's name (patient_name) so we can identify their note. "
+            "Then proceed with chief complaint and HPI (onset, duration, location, quality, severity 0–10, "
+            "aggravating/relieving factors, associated symptoms). After each answer, call `record_answer(qid, answer)`. "
+            "Next cover medications and allergies, then brief past medical/surgical history, family and social history. "
+            "Use `other_context` to capture any additional relevant details the patient volunteers. "
+            "DO NOT ask about sex, pregnancy, menstrual cycle, or gynecologic topics unless the patient brings them up; "
+            "if they do, summarize briefly under `other_context` without further probing. "
+            "When finished or if the patient says stop, call `finalize_note()` and then say only a short thank-you. "
+            "Never include any JSON in your spoken reply."
+        )
+    )
+
+    # Graceful termination watcher
+    async def _completion_watcher():
+        try:
+            while True:
+                await asyncio.sleep(0.5)
+                try:
+                    ud = session.userdata
+                except Exception:
+                    continue
+                if isinstance(ud, dict) and ud.get("survey_complete") is True:
+                    try:
+                        if ud.get("note_json"):
+                            logger.info("Final Pre-Consultation Note (server-side):\n%s",
+                                        json.dumps(ud["note_json"], indent=2))
+                    except Exception as e:
+                        logger.warning("Could not log final JSON: %s", e)
+                    await asyncio.sleep(2.0)
+                    try:
+                        ctx.shutadown(reason="Intake completed")
+                    except Exception as e:
+                        logger.warning("Shutdown error: %s", e)
+                    break
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.create_task(_completion_watcher())
+
+# -------------------- Run app --------------------
+if __name__ == "__main__":
+    agents.cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, agent_name="Agent A"))

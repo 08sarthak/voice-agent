@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Agent Starter React — Architecture & Connection Flow</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial; line-height:1.6; padding:24px; color:#111 }
+    pre { background:#f6f8fa; padding:12px; border-radius:6px; overflow:auto }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, 'Roboto Mono', 'Courier New', monospace }
+    h1,h2,h3 { color:#111 }
+    h1 { font-size:24px; margin-top:8px }
+    h2 { font-size:18px; margin-top:18px }
+    ul { margin-top:0 }
+    .muted { color:#555 }
+  </style>
+</head>
+<body>
+  <h1>Agent Starter React — Architecture &amp; Connection Flow</h1>
+  <p>This document is a Google-Docs-ready, detailed explanation of the Agent Starter React application (LiveKit voice assistant starter). It covers architecture, connection flow, token generation, WebRTC/LiveKit features, UI mapping, environment variables, and suggested diagrams.</p>
+  <p class="muted">You can copy-paste this HTML into Google Docs by downloading and then importing the file, or by opening the HTML in a browser and copying the rendered content into a Google Doc.</p>
+
+  <hr />
+
+  <h2>1. Overview</h2>
+  <ul>
+    <li>This is a Next.js frontend for a LiveKit Voice Assistant example.</li>
+    <li>Purpose: provide a web UI that connects to LiveKit, publishes microphone/camera, receives agent audio/video/transcriptions, and uses LiveKit data channels for chat.</li>
+  </ul>
+
+  <h2>2. High-level architecture</h2>
+  <ul>
+    <li><strong>Client (Next.js + React)</strong>
+      <ul>
+        <li>UI components (media tiles, controls, chat)</li>
+        <li>LiveKit client (<code>livekit-client</code>, <code>@livekit/components-react</code>)</li>
+        <li><code>Provider</code> component creates and manages <code>Room</code></li>
+        <li><code>useConnectionDetails</code> fetches connection details from server endpoint</li>
+      </ul>
+    </li>
+    <li><strong>Server (Next.js API route)</strong>
+      <ul>
+        <li><code>/api/connection-details</code> uses <code>livekit-server-sdk</code> to mint participant JWT tokens (secure)</li>
+        <li>Requires <code>LIVEKIT_API_KEY</code>, <code>LIVEKIT_API_SECRET</code>, <code>LIVEKIT_URL</code></li>
+      </ul>
+    </li>
+  </ul>
+
+  <h2>3. Key files</h2>
+  <ul>
+    <li>Server-side token generation:
+      <ul><li><code>app/api/connection-details/route.ts</code></li></ul>
+    </li>
+    <li>Client-side connection requests:
+      <ul><li><code>hooks/useConnectionDetails.ts</code></li></ul>
+    </li>
+    <li>Room provider &amp; connect:
+      <ul><li><code>components/provider.tsx</code></li></ul>
+    </li>
+    <li>UI components:
+      <ul>
+        <li>Media tiles: <code>components/livekit/media-tiles.tsx</code>, <code>video-tile.tsx</code>, <code>agent-tile.tsx</code></li>
+        <li>Device selection: <code>components/livekit/device-select.tsx</code></li>
+        <li>Control bar: <code>components/livekit/agent-control-bar/*</code></li>
+      </ul>
+    </li>
+    <li>Utilities:
+      <ul>
+        <li><code>lib/utils.ts</code> (app config fetcher)</li>
+        <li><code>hooks/useChatAndTranscription.ts</code> (merges transcriptions and chat)</li>
+      </ul>
+    </li>
+  </ul>
+
+  <h2>4. Environment variables</h2>
+  <ul>
+    <li>Server-side:
+      <ul>
+        <li><code>LIVEKIT_URL</code></li>
+        <li><code>LIVEKIT_API_KEY</code></li>
+        <li><code>LIVEKIT_API_SECRET</code></li>
+      </ul>
+    </li>
+    <li>Client-side:
+      <ul>
+        <li><code>NEXT_PUBLIC_CONN_DETAILS_ENDPOINT</code> (optional)</li>
+        <li><code>NEXT_PUBLIC_APP_CONFIG_ENDPOINT</code> (optional)</li>
+        <li><code>SANDBOX_ID</code> (optional)</li>
+      </ul>
+    </li>
+    <li>Token TTL: 15 minutes (set in server token creation)</li>
+  </ul>
+
+  <h2>5. Connection &amp; token generation flow (sequence)</h2>
+  <ol>
+    <li>Client POSTs to <code>/api/connection-details</code> requesting connection details (includes optional <code>room_config</code>).</li>
+    <li>Server verifies env vars and creates <code>AccessToken</code> with <code>livekit-server-sdk</code> and a <code>VideoGrant</code>.</li>
+    <li>Server replies with <code>{ serverUrl, roomName, participantToken, participantName }</code>.</li>
+    <li>Client <code>Provider</code> calls <code>room.localParticipant.setMicrophoneEnabled(..., preConnectBuffer: true)</code> and <code>room.connect(serverUrl, participantToken)</code>.</li>
+    <li>LiveKit server authenticates token and admits participant; signaling and ICE negotiation complete.</li>
+    <li>Local participant publishes tracks; UI displays local and remote tracks.</li>
+    <li>Transcriptions and chat are delivered via LiveKit streams and data channels, accessible through <code>@livekit/components-react</code> hooks.</li>
+  </ol>
+
+  <h2>6. WebRTC features used</h2>
+  <ul>
+    <li>Microphone/camera/screen share (Tracks)</li>
+    <li>Pre-connect buffering for audio</li>
+    <li>Data channels for chat</li>
+    <li>Text transcription stream (transcription segments)</li>
+    <li>Permissions model for publish restrictions (derived from LiveKit participant permissions)</li>
+  </ul>
+
+  <h2>7. Component mapping (how UI maps to LiveKit functionality)</h2>
+  <ul>
+    <li><code>Provider</code> -> Room creation &amp; connect</li>
+    <li><code>useConnectionDetails</code> -> fetches serverUrl and participantToken</li>
+    <li><code>agent-control-bar</code> -> toggles publish/unpublish of local tracks</li>
+    <li><code>media-tiles</code> &amp; <code>agent-tile</code> -> render agent and local tracks</li>
+    <li><code>useChatAndTranscription</code> -> merges transcription streams + chat messages</li>
+  </ul>
+
+  <h2>8. Deployment notes &amp; best practices</h2>
+  <ul>
+    <li>Keep LiveKit API secret server-side; generate tokens server-side only.</li>
+    <li>Consider allowing named rooms or authenticated requests to <code>/api/connection-details</code> in production.</li>
+    <li>Token TTL is short; client refresh logic exists but ensure refresh UX is handled.</li>
+    <li>If using LiveKit Cloud sandbox, the app can be used with sandbox-provided credentials and endpoints.</li>
+  </ul>
+
+  <h2>9. Suggested diagrams and mermaid snippets</h2>
+  <p>Sequence diagram (mermaid):</p>
+
+  <pre><code class="language-mermaid">sequenceDiagram
+  participant Browser
+  participant NextAPI as /api/connection-details
+  participant LiveKitServer
+  Browser->&gt;&gt;NextAPI: POST /api/connection-details
+  NextAPI-&gt;&gt;LiveKitServer: Create AccessToken (API_KEY/SECRET) -&gt; JWT
+  NextAPI--&gt;&gt;Browser: { serverUrl, participantToken }
+  Browser-&gt;&gt;LiveKitServer: room.connect(serverUrl, participantToken) (signaling)
+  LiveKitServer--&gt;&gt;Browser: signaling responses / tracks
+  Browser-&gt;&gt;LiveKitServer: publish tracks / send data messages
+  LiveKitServer--&gt;&gt;Browser: remote tracks, transcriptions, chat messages
+</code></pre>
+
+  <h2>10. Appendices</h2>
+  <h3>Developer setup (.env.local example)</h3>
+  <pre><code>LIVEKIT_API_KEY=your_key_here
+LIVEKIT_API_SECRET=your_secret_here
+LIVEKIT_URL=https://your-livekit-host
+NEXT_PUBLIC_CONN_DETAILS_ENDPOINT=/api/connection-details
+NEXT_PUBLIC_APP_CONFIG_ENDPOINT=https://example.com/config
+SANDBOX_ID=
+</code></pre>
+
+  <h3>How to import this into Google Docs (simple)</h3>
+  <ul>
+    <li>Option 1 (copy/paste): open this file, copy all contents, paste into a new Google Doc. Adjust headings and code blocks if needed.</li>
+    <li>Option 2 (HTML import): convert the markdown to HTML (e.g., using a Markdown editor or Pandoc) and import the HTML into Google Docs for better formatting.</li>
+  </ul>
+
+  <p>Alternative: If you want I can add an <code>docs/AGENT_ARCHITECTURE.html</code> export or convert and commit a DOCX.</p>
+
+  <hr />
+  <p class="muted">File created: <code>docs/AGENT_ARCHITECTURE.md</code></p>
+
+  <p>If you'd like, I can now:</p>
+  <ul>
+    <li>Also create an <code>docs/AGENT_ARCHITECTURE.html</code> (HTML export) for direct Google Docs import.</li>
+    <li>Create a <code>docs/ARCHITECTURE_DIAGRAM.mmd</code> (mermaid) and PNG export.</li>
+    <li>Or directly open a Google Doc with the content (requires Google API access/credentials).</li>
+  </ul>
+
+</body>
+</html>
